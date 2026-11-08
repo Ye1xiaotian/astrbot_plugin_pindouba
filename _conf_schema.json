@@ -106,6 +106,23 @@
         "type": "bool",
         "default": true
     },
+    "gallery_enable": {
+        "description": "画廊记录",
+        "hint": "聊天中生成的拼豆画/EVA 风格化自动存入 WebUI 画廊，可在插件详情页的「拼豆工作室」里浏览和重新编辑",
+        "type": "bool",
+        "default": true
+    },
+    "gallery_max_items": {
+        "description": "画廊容量",
+        "hint": "画廊最多保留多少张作品，超出自动淘汰最旧的",
+        "type": "int",
+        "slider": {
+            "min": 50,
+            "max": 1000,
+            "step": 50
+        },
+        "default": 200
+    },
     "enable_cache": {
         "description": "同图缓存",
         "hint": "同一张图片（内容相同即可，链接变了也算）再次触发时跳过模型识别直接出图，不消耗 API",

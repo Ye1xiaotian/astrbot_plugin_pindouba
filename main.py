@@ -12,13 +12,18 @@ from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.api.message_components import At, Image, Reply
 from astrbot.api.provider import Provider
 from astrbot.api.star import Context, Star
-from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+from astrbot.core.utils.astrbot_path import (
+    get_astrbot_plugin_data_path,
+    get_astrbot_temp_path,
+)
 
 try:
     from .eva import render_eva_png
+    from .gallery import GalleryStore
     from .renderer import (
         MAX_ASPECT_RATIO,
         AsciiArt,
+        art_to_grid_png_bytes,
         bead_material_counts,
         bead_material_lines,
         merge_minor_bead_colors,
@@ -26,13 +31,16 @@ try:
         paint_bead_chart_png,
         render_ascii_art,
     )
+    from .web import register_web_apis
 except (
     ImportError
 ):  # Fallback when the plugin dir is imported as a plain module (tests).
     from eva import render_eva_png
+    from gallery import GalleryStore
     from renderer import (
         MAX_ASPECT_RATIO,
         AsciiArt,
+        art_to_grid_png_bytes,
         bead_material_counts,
         bead_material_lines,
         merge_minor_bead_colors,
@@ -40,6 +48,7 @@ except (
         paint_bead_chart_png,
         render_ascii_art,
     )
+    from web import register_web_apis
 
 EXTRACT_ATTEMPTS = 2
 """Scene extraction: 1 call + 1 retry on timeout/exception/illegal JSON."""
@@ -138,6 +147,20 @@ class PindoubaPlugin(Star):
         self._inflight: dict[str, float] = {}
         # unified_msg_origin -> (timestamp, image ref) of the latest seen image
         self._last_image: dict[str, tuple[float, str]] = {}
+
+        # WebUI studio: gallery store + view API routes. A registration
+        # failure must not take the chat features down with it.
+        data_root = Path(get_astrbot_plugin_data_path()) / "astrbot_plugin_pindouba"
+        self._gallery = GalleryStore(
+            data_root / "gallery",
+            max_items=int(self.config.get("gallery_max_items", 200)),
+        )
+        self._uploads_dir = data_root / "uploads"
+        try:
+            register_web_apis(self.context, self._gallery, self._uploads_dir)
+            logger.info("[pindouba] studio web APIs registered")
+        except Exception as e:
+            logger.warning(f"[pindouba] studio web API registration failed: {e}")
 
     async def initialize(self):
         """Log readiness so the renderer is visible at startup."""
@@ -366,6 +389,14 @@ class PindoubaPlugin(Star):
                 "图片处理失败（生成图片时出错），请重试或换一张图片试试。"
             )
             return
+        self._gallery_record(
+            out_path,
+            art=None,
+            chart_path=None,
+            mode="eva",
+            caption_bits=[],
+            event=event,
+        )
         yield event.make_result().file_image(str(out_path))
 
     async def _generate_flow(
@@ -498,6 +529,7 @@ class PindoubaPlugin(Star):
         result = event.make_result().file_image(str(out_path))
 
         chart_on = bool(self.config.get("bead_chart", False))
+        chart_made: Path | None = None
         if chart_on and art.kind != "bead":
             caption_bits.append("图纸功能仅支持拼豆（bead）渲染模式")
         elif chart_on:
@@ -528,6 +560,15 @@ class PindoubaPlugin(Star):
         # One message: art (and chart) images first, caption text last.
         if caption_bits:
             result.message("\n".join(caption_bits))
+        render_mode_cfg = str(self.config.get("render_mode", "auto"))
+        self._gallery_record(
+            out_path,
+            art=art,
+            chart_path=chart_made,
+            mode="bead" if render_mode_cfg == "auto" else render_mode_cfg,
+            caption_bits=caption_bits,
+            event=event,
+        )
         yield result
 
     async def _extract_scene(self, provider: Provider, image_ref: str) -> dict:
@@ -610,6 +651,53 @@ class PindoubaPlugin(Star):
             f"cropped={crop is not None} palette={palette} dither={dither}"
         )
         return art
+
+    def _gallery_record(
+        self,
+        png_path: Path,
+        *,
+        art: AsciiArt | None,
+        chart_path: Path | None,
+        mode: str,
+        caption_bits: list[str],
+        event: AstrMessageEvent,
+    ) -> None:
+        """Store a finished render into the WebUI gallery (best effort).
+
+        Chat renders land here automatically; a failure must never break
+        the message the user is waiting for, so everything is guarded.
+
+        Args:
+            png_path: Painted art PNG (already on disk).
+            art: The grid; a re-edit grid is only stored for bead kind
+                (char/dot cells are not bead-grid colors).
+            chart_path: Bead chart PNG, when one was painted.
+            mode: Render mode used (chat mode name, or "eva").
+            caption_bits: Caption fragments shown in chat (kept as context).
+            event: Triggering event (only its session id is kept).
+        """
+        if not self.config.get("gallery_enable", True):
+            return
+        try:
+            self._gallery.save(
+                Path(png_path).read_bytes(),
+                grid_png=(
+                    art_to_grid_png_bytes(art)
+                    if art is not None and art.kind == "bead"
+                    else None
+                ),
+                chart_png=Path(chart_path).read_bytes() if chart_path else None,
+                meta={
+                    "source": "chat",
+                    "mode": mode,
+                    "width": art.width if art is not None else 0,
+                    "height": art.height if art is not None else 0,
+                    "caption": "；".join(caption_bits)[:200],
+                    "session": event.unified_msg_origin,
+                },
+            )
+        except Exception as e:
+            logger.warning(f"[pindouba] gallery record failed: {e}")
 
     def _scene_crop_fractions(
         self, scene: dict | None

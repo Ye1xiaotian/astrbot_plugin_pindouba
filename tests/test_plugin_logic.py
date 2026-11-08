@@ -100,8 +100,12 @@ except ImportError:
     def _get_astrbot_temp_path():
         return tempfile.gettempdir()
 
+    def _get_astrbot_plugin_data_path():
+        return tempfile.mkdtemp(prefix="pdb_data_")
+
     path_mod = types.ModuleType("astrbot.core.utils.astrbot_path")
     path_mod.get_astrbot_temp_path = _get_astrbot_temp_path
+    path_mod.get_astrbot_plugin_data_path = _get_astrbot_plugin_data_path
 
     for name, mod in {
         "astrbot": astrbot,

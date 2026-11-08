@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>拼豆工作室</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <nav class="tabs" id="tabs">
+        <button class="tab is-active" data-view="canvas" type="button">工作台</button>
+        <button class="tab" data-view="gallery" type="button">画廊</button>
+      </nav>
+      <div class="topbar-actions" id="canvas-actions" hidden>
+        <button id="btn-change" class="ghost" type="button" title="重新上传一张图片">换图</button>
+        <button id="btn-chart" class="ghost" type="button" title="生成每格标色号的图纸">生成图纸</button>
+        <button id="btn-save" class="ghost" type="button">存入画廊</button>
+        <button id="btn-download" class="primary" type="button">下载 PNG</button>
+      </div>
+    </header>
+
+    <main class="studio-stage" id="stage">
+      <!-- 画布工作台 -->
+      <section class="studio-view is-active" id="view-canvas">
+        <aside class="side params">
+          <h2>渲染参数</h2>
+          <label class="field">
+            <span>画法</span>
+            <select id="p-mode">
+              <option value="bead">拼豆（像素方格）</option>
+              <option value="eva">EVA 风格化</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>宽度（列数）<b id="p-width-val">80</b></span>
+            <input id="p-width" type="range" min="16" max="120" step="4" value="80" />
+          </label>
+          <label class="field check">
+            <input id="p-palette" type="checkbox" />
+            <span>MARD 色板量化</span>
+          </label>
+          <label class="field check">
+            <input id="p-dither" type="checkbox" />
+            <span>色板抖动</span>
+          </label>
+          <p class="hint" id="param-hint">上传图片后按当前参数自动渲染；改参数会自动重渲。</p>
+          <p class="hint warn" id="render-state" hidden>渲染中…</p>
+        </aside>
+
+        <div class="canvas-area" id="canvas-area">
+          <div class="dropzone" id="dropzone">
+            <div class="dropzone-inner">
+              <div class="dropzone-icon">🧩</div>
+              <p>把图片拖到这里，或</p>
+              <button id="btn-upload" class="primary" type="button">上传图片</button>
+              <input id="file-input" type="file" accept="image/*" hidden />
+              <p class="hint">jpg / png / webp / gif / bmp，≤ 20MB</p>
+            </div>
+          </div>
+          <div class="canvas-scroll" id="canvas-scroll" hidden>
+            <div class="canvas-toolbar" id="canvas-toolbar">
+              <button id="mode-art" class="tool is-active" type="button">成品</button>
+              <button id="mode-source" class="tool" type="button" hidden>原图</button>
+            </div>
+            <canvas id="grid-canvas"></canvas>
+            <img id="source-img" class="preview-img" alt="原图" hidden />
+            <img id="preview-img" class="preview-img" alt="渲染结果" hidden />
+            <div class="zoom" id="zoom-bar" hidden>
+              <button id="zoom-out" type="button" aria-label="缩小">−</button>
+              <span id="zoom-val">适应</span>
+              <button id="zoom-in" type="button" aria-label="放大">＋</button>
+            </div>
+          </div>
+        </div>
+
+        <aside class="side bead-panel" id="bead-panel" hidden>
+          <h2>豆子盘</h2>
+          <div class="tools">
+            <button class="tool is-active" data-tool="brush" type="button" title="用选中的豆子涂色">画笔</button>
+            <button class="tool" data-tool="eraser" type="button" title="恢复为原始渲染色">橡皮</button>
+            <button class="tool" data-tool="picker" type="button" title="从格子取色">吸色</button>
+            <button class="tool" data-tool="undo" type="button" title="撤销上一笔 (Ctrl+Z)">撤销</button>
+          </div>
+          <div class="rec" id="rec-section" hidden>
+            <h3>本图所需</h3>
+            <div class="swatches rec-swatches" id="rec-swatches"></div>
+          </div>
+          <input id="bead-search" class="bead-search" type="text" placeholder="按色号搜索，如 C9" />
+          <div class="swatches" id="swatches"></div>
+          <label class="free-color">
+            <span>自由取色</span>
+            <input id="free-color" type="color" value="#54718f" />
+          </label>
+          <div class="materials" id="materials">
+            <h3>材料清单</h3>
+            <p class="hint">渲染或涂改后自动统计</p>
+          </div>
+        </aside>
+      </section>
+
+      <!-- 画廊 -->
+      <section class="studio-view" id="view-gallery">
+        <div class="gallery-head">
+          <h2>画廊 <span id="gallery-count" class="count"></span></h2>
+          <div class="head-actions">
+            <button id="btn-more" class="ghost" type="button" hidden>加载更多</button>
+            <button id="btn-refresh" class="ghost" type="button">刷新</button>
+          </div>
+        </div>
+        <div class="gallery-grid" id="gallery-grid">
+          <p class="hint" id="gallery-empty">还没有作品：在聊天里拼一张，或在工作台保存一张。</p>
+        </div>
+      </section>
+    </main>
+
+    <!-- 大图/详情 -->
+    <div class="modal" id="detail-modal" hidden>
+      <div class="modal-card">
+        <button class="modal-close" id="detail-close" type="button" aria-label="关闭">×</button>
+        <div class="modal-body">
+          <img id="detail-art" alt="作品" />
+          <img id="detail-chart" alt="图纸" hidden />
+        </div>
+        <div class="modal-side">
+          <p id="detail-meta" class="hint"></p>
+          <div class="modal-actions">
+            <button id="detail-reedit" class="primary" type="button">重新编辑</button>
+            <button id="detail-download" class="ghost" type="button">下载</button>
+            <button id="detail-delete" class="danger" type="button">删除</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 页内确认框：沙箱 iframe 里 confirm() 被浏览器静默屏蔽，必须自建 -->
+    <div class="modal" id="confirm-modal" hidden>
+      <div class="modal-card confirm-card">
+        <p id="confirm-text"></p>
+        <div class="confirm-actions">
+          <button id="confirm-cancel" class="ghost" type="button">取消</button>
+          <button id="confirm-ok" class="primary" type="button">确定</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" hidden></div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

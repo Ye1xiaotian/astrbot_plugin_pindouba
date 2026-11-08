@@ -13,6 +13,7 @@ Every cell keeps the averaged color of its source pixels so the PNG painter
 can color characters (or individual braille dots) accordingly.
 """
 
+import io
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -477,6 +478,70 @@ def paint_ascii_art_png(
 # --------------------------------------------------------------------- #
 
 
+def quantize_bead_cells(
+    cells: list[list[float]],
+    cols: int,
+    rows: int,
+    palette: bool,
+    dither: bool,
+) -> list[tuple[int, int, int]]:
+    """Map a flat cell working copy onto the bead palette (or pass through).
+
+    The shared quantization core of the bead renderer and the studio's
+    grid-quantize API: both quantize at the downsampled-cell stage, so an
+    edited grid quantized here matches what a fresh render would produce.
+
+    Args:
+        cells: Row-major [r, g, b] working copy; Floyd-Steinberg diffusion
+            mutates it (errors accumulate past 0-255 as floats).
+        cols: Grid width.
+        rows: Grid height.
+        palette: When False, colors pass through untouched (truecolor).
+        dither: Palette only - push each cell's quantization error onto its
+            right/bottom neighbors before they pick their color, so flat
+            gradients blend between palette colors instead of banding.
+
+    Returns:
+        The final color per cell index (row-major).
+    """
+    # Without dithering every cell is independent, so quantize the whole
+    # grid in one vectorized pass instead of per-cell palette searches.
+    keys: list[tuple[int, int, int]] | None = None
+    lut: dict[tuple[int, int, int], tuple[int, int, int]] | None = None
+    if palette and not dither:
+        keys = [tuple(cell) for cell in cells]
+        lut = _nearest_bead_colors_batch(keys)
+
+    out: list[tuple[int, int, int]] = []
+    for r in range(rows):
+        for c in range(cols):
+            i = r * cols + c
+            if lut is not None:
+                color = lut[keys[i]]
+            elif palette:
+                color = _nearest_bead_color(cells[i])
+            else:
+                color = tuple(cells[i])
+            out.append(color)
+            if not (palette and dither):
+                continue
+            err = [cells[i][k] - color[k] for k in range(3)]
+            fanout = []
+            if c + 1 < cols:
+                fanout.append((i + 1, 7))
+            if r + 1 < rows:
+                base = i + cols
+                if c > 0:
+                    fanout.append((base - 1, 3))
+                fanout.append((base, 5))
+                if c + 1 < cols:
+                    fanout.append((base + 1, 1))
+            for j, weight in fanout:
+                for k in range(3):
+                    cells[j][k] += err[k] * weight / 16
+    return out
+
+
 def _render_bead(
     img: Image.Image,
     cols: int,
@@ -516,44 +581,8 @@ def _render_bead(
     # Float RGB working copy: dithering errors accumulate past 0-255 before
     # the next cell's nearest-palette lookup.
     cells = [[raw[3 * i], raw[3 * i + 1], raw[3 * i + 2]] for i in range(cols * rows)]
-
-    # Without dithering every cell is independent, so quantize the whole
-    # grid in one vectorized pass instead of per-cell palette searches.
-    keys: list[tuple[int, int, int]] | None = None
-    lut: dict[tuple[int, int, int], tuple[int, int, int]] | None = None
-    if palette and not dither:
-        keys = [tuple(cell) for cell in cells]
-        lut = _nearest_bead_colors_batch(keys)
-
-    rows_out: list[list[tuple[str, tuple[int, int, int]]]] = []
-    for r in range(rows):
-        row: list[tuple[str, tuple[int, int, int]]] = []
-        for c in range(cols):
-            i = r * cols + c
-            if lut is not None:
-                color = lut[keys[i]]
-            elif palette:
-                color = _nearest_bead_color(cells[i])
-            else:
-                color = tuple(cells[i])
-            row.append(("■", color))
-            if not (palette and dither):
-                continue
-            err = [cells[i][k] - color[k] for k in range(3)]
-            fanout = []
-            if c + 1 < cols:
-                fanout.append((i + 1, 7))
-            if r + 1 < rows:
-                base = i + cols
-                if c > 0:
-                    fanout.append((base - 1, 3))
-                fanout.append((base, 5))
-                if c + 1 < cols:
-                    fanout.append((base + 1, 1))
-            for j, weight in fanout:
-                for k in range(3):
-                    cells[j][k] += err[k] * weight / 16
-        rows_out.append(row)
+    colors = quantize_bead_cells(cells, cols, rows, palette, dither)
+    rows_out = [[("■", colors[r * cols + c]) for c in range(cols)] for r in range(rows)]
     return AsciiArt(rows=rows_out, kind="bead")
 
 
@@ -1019,6 +1048,65 @@ def _paint_bead_png(
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_path)
     return str(out_path)
+
+
+# --------------------------------------------------------------------- #
+# Grid serialization (one pixel per cell)
+# --------------------------------------------------------------------- #
+
+MAX_GRID_CELLS = 100_000
+"""Upper bound for the pixel-per-cell codec: a 120-wide bead grid at the
+6:1 aspect guard tops out at 72k cells, with headroom."""
+
+
+def art_to_grid_png_bytes(art: AsciiArt) -> bytes:
+    """Encode a bead grid as an in-memory PNG, one pixel per cell.
+
+    PNG is lossless, so palette-quantized colors round-trip exactly - this
+    is the compact carrier for "re-editable grid" payloads (gallery items,
+    studio editor state).
+
+    Args:
+        art: The bead grid (kind "bead"); each cell is one pixel.
+
+    Returns:
+        PNG bytes of the width-x-height cell image.
+
+    Raises:
+        ValueError: On an empty grid or a grid beyond MAX_GRID_CELLS.
+    """
+    if not art.rows:
+        raise ValueError("empty grid")
+    if art.width * art.height > MAX_GRID_CELLS:
+        raise ValueError(f"grid too large to encode ({art.width}x{art.height})")
+    img = Image.new("RGB", (art.width, art.height))
+    img.putdata([rgb for row in art.rows for _, rgb in row])
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def grid_png_bytes_to_art(data: bytes) -> AsciiArt:
+    """Decode a one-pixel-per-cell PNG back into a bead grid.
+
+    Args:
+        data: PNG bytes produced by `art_to_grid_png_bytes` (or any image
+            whose every pixel stands for one bead cell).
+
+    Returns:
+        The bead AsciiArt grid (chars are "■" placeholders).
+
+    Raises:
+        ValueError: On an unreadable image or one beyond MAX_GRID_CELLS.
+    """
+    with Image.open(io.BytesIO(data)) as img:
+        rgb = img.convert("RGB")
+    w, h = rgb.size
+    if w < 1 or h < 1 or w * h > MAX_GRID_CELLS:
+        raise ValueError(f"invalid grid image ({w}x{h})")
+    pixels = list(rgb.getdata())
+    rows = [[("■", pixels[r * w + c]) for c in range(w)] for r in range(h)]
+    return AsciiArt(rows=rows, kind="bead")
 
 
 def bead_material_counts(art: AsciiArt) -> dict[str, int] | None:
