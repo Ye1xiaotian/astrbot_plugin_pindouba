@@ -8,16 +8,25 @@ const bridge = window.AstrBotPluginView;
 
 const $ = (id) => document.getElementById(id);
 const els = {
+  topbar: $("topbar"),
+  stage: $("stage"),
   tabs: $("tabs"),
   canvasActions: $("canvas-actions"),
   dropzone: $("dropzone"),
   btnUpload: $("btn-upload"),
   fileInput: $("file-input"),
   canvasArea: $("canvas-area"),
-  canvasScroll: $("canvas-scroll"),
+  canvasScroll: $("canvas-scroll"), // viewport (HUD positioning context)
+  canvasScroller: $("canvas-scroller"), // the element that actually scrolls
+  canvasToolbar: $("canvas-toolbar"),
+  canvasStage: $("canvas-stage"),
   gridCanvas: $("grid-canvas"),
+  fxCanvas: $("fx-canvas"),
   sourceImg: $("source-img"),
   previewImg: $("preview-img"),
+  pickerLoupe: $("picker-loupe"),
+  loupeDot: $("loupe-dot"),
+  loupeCode: $("loupe-code"),
   zoomBar: $("zoom-bar"),
   zoomVal: $("zoom-val"),
   pMode: $("p-mode"),
@@ -27,6 +36,8 @@ const els = {
   pDither: $("p-dither"),
   renderState: $("render-state"),
   beadPanel: $("bead-panel"),
+  currentDot: $("current-dot"),
+  currentLabel: $("current-label"),
   recSection: $("rec-section"),
   recSwatches: $("rec-swatches"),
   swatches: $("swatches"),
@@ -44,10 +55,17 @@ const els = {
   detailDownload: $("detail-download"),
   detailDelete: $("detail-delete"),
   detailClose: $("detail-close"),
+  confirmModal: $("confirm-modal"),
+  confirmOk: $("confirm-ok"),
+  confirmCancel: $("confirm-cancel"),
   toast: $("toast"),
+  toastText: $("toast-text"),
 };
 
 const REDUCE_MOTION = matchMedia("(prefers-reduced-motion: reduce)");
+const EASE_SNAPPY = "cubic-bezier(0.22, 1, 0.36, 1)";
+const ZOOM_MIN = 3;
+const ZOOM_MAX = 40;
 
 // palette.js: [["A1", [r, g, b]], ...]
 const BEAD_RGB_BY_CODE = new Map(BEAD_COLORS.map(([code, rgb]) => [rgb.join(","), code]));
@@ -58,8 +76,10 @@ const state = {
   mode: "bead",
   grid: null, // { w, h, cells: [[r,g,b],...], original: same } - editable bead grid
   zoom: null, // px per cell; null = fit
+  px: 0, // cell size of the last drawGrid()
   tool: "brush",
   color: [84, 113, 143],
+  selectedCode: null, // MARD code of the selected bead (both swatch lists)
   undoStack: [],
   dirty: false,
   rendering: false,
@@ -74,21 +94,83 @@ await bridge.ready();
 
 /* ---------- small helpers ---------- */
 
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const rgbCss = (c) => `rgb(${c[0]},${c[1]},${c[2]})`;
+const rgbHex = (c) => `#${c.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+
+function isTypingTarget(target) {
+  const tag = target?.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable;
+}
+
+function anyModalOpen() {
+  return els.confirmModal.dataset.open === "true" || els.detailModal.dataset.open === "true";
+}
+
 let toastTimer = 0;
-function toast(text) {
-  els.toast.textContent = text;
-  els.toast.hidden = false;
+function toast(text, tone = "info") {
+  const wasOpen = els.toast.dataset.open === "true";
+  els.toastText.textContent = text;
+  els.toast.dataset.tone = tone;
+  els.toast.dataset.open = "true";
+  if (wasOpen && !REDUCE_MOTION.matches) {
+    // Repeated toasts pulse in place instead of re-entering.
+    els.toast.animate(
+      [
+        { transform: "translate(-50%, 0) scale(1)" },
+        { transform: "translate(-50%, -2px) scale(1.04)", offset: 0.4 },
+        { transform: "translate(-50%, 0) scale(1)" },
+      ],
+      { duration: 220, easing: EASE_SNAPPY },
+    );
+  }
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
-    els.toast.hidden = true;
-  }, 2200);
+    els.toast.dataset.open = "false";
+  }, tone === "error" ? 3200 : 2200);
+}
+
+/* Modals: data-open drives the CSS transitions; everything behind the
+   topmost open modal is made inert, and focus returns where it came from. */
+const modalReturnFocus = new Map();
+
+function syncModalInert() {
+  const confirmOpen = els.confirmModal.dataset.open === "true";
+  const detailOpen = els.detailModal.dataset.open === "true";
+  const anyOpen = confirmOpen || detailOpen;
+  els.topbar.inert = anyOpen;
+  els.stage.inert = anyOpen;
+  els.confirmModal.inert = !confirmOpen;
+  els.detailModal.inert = !detailOpen || confirmOpen;
+}
+
+function setModalOpen(modalEl, open) {
+  const wasOpen = modalEl.dataset.open === "true";
+  if (open && !wasOpen) modalReturnFocus.set(modalEl, document.activeElement);
+  modalEl.dataset.open = open ? "true" : "false";
+  syncModalInert();
+  if (open && !wasOpen) {
+    const target = modalEl === els.confirmModal ? els.confirmCancel : els.detailClose;
+    requestAnimationFrame(() => target.focus({ preventScroll: true }));
+  } else if (!open && wasOpen) {
+    const prev = modalReturnFocus.get(modalEl);
+    modalReturnFocus.delete(modalEl);
+    if (prev?.isConnected && !prev.closest("[inert]")) prev.focus({ preventScroll: true });
+  }
+}
+
+function setRenderingState(active) {
+  state.rendering = active;
+  els.renderState.hidden = !active;
+  els.canvasStage.classList.toggle("is-rendering", active);
+  els.canvasArea.classList.toggle("is-busy", active);
 }
 
 async function api(fn, ...args) {
   try {
     return await fn.call(bridge, ...args);
   } catch (e) {
-    toast(e?.message || "请求失败");
+    toast(e?.message || "请求失败", "error");
     throw e;
   }
 }
@@ -106,7 +188,7 @@ function askConfirm(text) {
   return new Promise((resolve) => {
     confirmResolve = resolve;
     $("confirm-text").textContent = text;
-    $("confirm-modal").hidden = false;
+    setModalOpen(els.confirmModal, true);
   });
 }
 
@@ -114,14 +196,14 @@ function settleConfirm(result) {
   if (!confirmResolve) return;
   const resolve = confirmResolve;
   confirmResolve = null;
-  $("confirm-modal").hidden = true;
+  setModalOpen(els.confirmModal, false);
   resolve(result);
 }
 
-$("confirm-ok").addEventListener("click", () => settleConfirm(true));
-$("confirm-cancel").addEventListener("click", () => settleConfirm(false));
-$("confirm-modal").addEventListener("click", (e) => {
-  if (e.target === $("confirm-modal")) settleConfirm(false);
+els.confirmOk.addEventListener("click", () => settleConfirm(true));
+els.confirmCancel.addEventListener("click", () => settleConfirm(false));
+els.confirmModal.addEventListener("click", (e) => {
+  if (e.target === els.confirmModal) settleConfirm(false);
 });
 
 async function confirmRerender() {
@@ -137,37 +219,82 @@ function downloadBlob(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/* ---------- view switching (CSS crossfade) ---------- */
+/* ---------- sliding pill (segmented controls) ---------- */
+
+function bindSlidingPill(container, itemSelector) {
+  const pill = document.createElement("span");
+  pill.className = "pill-indicator is-snapping";
+  pill.setAttribute("aria-hidden", "true");
+  container.prepend(pill);
+  let hasMeasured = false;
+
+  const sync = (instant = false) => {
+    const active = container.querySelector(`${itemSelector}.is-active:not([hidden])`);
+    if (!active || active.offsetWidth === 0) {
+      pill.style.opacity = "0";
+      hasMeasured = false;
+      return;
+    }
+    // First placement (or after being hidden) snaps instead of flying in.
+    const snap = instant || !hasMeasured || REDUCE_MOTION.matches;
+    if (snap) pill.classList.add("is-snapping");
+    pill.style.opacity = "1";
+    pill.style.width = `${active.offsetWidth}px`;
+    pill.style.height = `${active.offsetHeight}px`;
+    pill.style.transform = `translate(${active.offsetLeft}px, ${active.offsetTop}px)`;
+    if (snap) {
+      void pill.offsetWidth; // commit the snapped position before re-enabling transitions
+      pill.classList.remove("is-snapping");
+      hasMeasured = true;
+    }
+  };
+
+  new ResizeObserver(() => sync(true)).observe(container);
+  queueMicrotask(() => sync(true));
+  return sync;
+}
+
+const syncTabsPill = bindSlidingPill(els.tabs, ".tab");
+const syncCanvasModePill = bindSlidingPill(els.canvasToolbar, ".seg-btn");
+const syncBeadToolsPill = bindSlidingPill(els.beadPanel.querySelector(".tools"), ".tool");
+
+/* ---------- view switching (stacked crossfade) ---------- */
 
 const views = { canvas: $("view-canvas"), gallery: $("view-gallery") };
 
 function switchView(name) {
   state.view = name;
   for (const [key, el] of Object.entries(views)) {
-    el.classList.toggle("is-active", key === name);
+    const active = key === name;
+    el.classList.toggle("is-active", active);
+    el.inert = !active;
   }
   for (const tab of els.tabs.querySelectorAll(".tab")) {
-    tab.classList.toggle("is-active", tab.dataset.view === name);
+    const active = tab.dataset.view === name;
+    tab.classList.toggle("is-active", active);
+    tab.setAttribute("aria-current", active ? "page" : "false");
   }
+  syncTabsPill();
+  if (name !== "canvas") endSpacePeek();
   els.canvasActions.hidden = name !== "canvas" || !currentArtExists();
   if (name === "gallery") refreshGallery();
 }
 
 els.tabs.addEventListener("click", (e) => {
   const tab = e.target.closest(".tab");
-  if (tab) switchView(tab.dataset.view);
+  if (tab && tab.dataset.view !== state.view) switchView(tab.dataset.view);
 });
 
 function currentArtExists() {
   return Boolean(state.grid || state.previewB64);
 }
 
-/* ---------- upload ---------- */
+/* ---------- upload & magnetic drag overlay ---------- */
 
 els.btnUpload.addEventListener("click", () => els.fileInput.click());
 $("btn-change").addEventListener("click", () => els.fileInput.click());
 els.dropzone.addEventListener("click", (e) => {
-  if (e.target === els.btnUpload) return;
+  if (e.target === els.btnUpload || state.rendering) return;
   if (!state.grid && !state.previewB64) els.fileInput.click();
 });
 els.fileInput.addEventListener("change", () => {
@@ -176,24 +303,51 @@ els.fileInput.addEventListener("change", () => {
   if (file) uploadAndRender(file);
 });
 
-// Drag & drop works over the whole canvas area, so a new image can be
-// dropped onto an existing render (dirty-confirm applies via upload).
-for (const type of ["dragenter", "dragover"]) {
-  els.canvasArea.addEventListener(type, (e) => {
-    e.preventDefault();
-    els.dropzone.classList.add("dragover");
-  });
-}
-for (const type of ["dragleave", "drop"]) {
-  els.canvasArea.addEventListener(type, (e) => {
-    e.preventDefault();
-    els.dropzone.classList.remove("dragover");
-  });
-}
+// dragenter/leave fire for every child crossed: count depth so the overlay
+// doesn't flicker, and only react to real file drags (not text/links).
+let dragDepth = 0;
+const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes("Files");
+const clearDragState = () => {
+  dragDepth = 0;
+  els.canvasArea.classList.remove("is-dragover");
+};
+
+els.canvasArea.addEventListener("dragenter", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth += 1;
+  els.canvasArea.classList.add("is-dragover");
+});
+els.canvasArea.addEventListener("dragover", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  e.dataTransfer.dropEffect = "copy";
+});
+els.canvasArea.addEventListener("dragleave", (e) => {
+  if (!hasFiles(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) els.canvasArea.classList.remove("is-dragover");
+});
 els.canvasArea.addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  clearDragState();
   const file = e.dataTransfer?.files?.[0];
   if (file) uploadAndRender(file);
 });
+// A file dropped anywhere else must not navigate the iframe away.
+document.addEventListener("dragover", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "none";
+});
+document.addEventListener("drop", (e) => {
+  if (hasFiles(e)) e.preventDefault();
+  clearDragState();
+});
+window.addEventListener("blur", clearDragState);
 
 async function uploadAndRender(file) {
   if (state.rendering) {
@@ -203,8 +357,7 @@ async function uploadAndRender(file) {
   if (state.dirty && !(await askConfirm("上传新图将丢弃当前的手动修改，继续？"))) {
     return;
   }
-  state.rendering = true;
-  els.renderState.hidden = false;
+  setRenderingState(true);
   try {
     const { file_id } = await api(bridge.upload, "upload", file);
     state.fileId = file_id;
@@ -215,8 +368,7 @@ async function uploadAndRender(file) {
   } finally {
     // Reset BEFORE calling renderCurrent: its re-entry guard would
     // otherwise see rendering=true and silently skip the first render.
-    state.rendering = false;
-    els.renderState.hidden = true;
+    setRenderingState(false);
   }
   await renderCurrent();
   // A new source image is a hard boundary: no undoing across it.
@@ -226,10 +378,28 @@ async function uploadAndRender(file) {
 
 /* ---------- parameter panel ---------- */
 
-els.pMode.addEventListener("change", () => {
-  state.mode = els.pMode.value;
+els.pMode.addEventListener("change", async () => {
+  const nextMode = els.pMode.value;
+  if (nextMode === state.mode) return;
+  if (!state.fileId) {
+    if (state.grid) {
+      els.pMode.value = state.mode;
+      syncParamUi();
+      toast("当前作品无原图，切换画法请先重新上传图片");
+      return;
+    }
+    state.mode = nextMode;
+    syncParamUi();
+    return;
+  }
+  if (!(await confirmRerender())) {
+    els.pMode.value = state.mode;
+    syncParamUi();
+    return;
+  }
+  state.mode = nextMode;
   syncParamUi();
-  reRenderIfPossible();
+  renderCurrent();
 });
 els.pWidth.addEventListener("input", () => {
   els.pWidthVal.textContent = els.pWidth.value;
@@ -237,8 +407,24 @@ els.pWidth.addEventListener("input", () => {
 let widthTimer = 0;
 els.pWidth.addEventListener("change", () => {
   clearTimeout(widthTimer);
-  widthTimer = setTimeout(() => {
-    if (state.mode !== "eva") reRenderIfPossible();
+  widthTimer = setTimeout(async () => {
+    if (state.mode === "eva") return;
+    if (!state.fileId) {
+      if (state.grid) {
+        els.pWidth.value = String(state.grid.w);
+        els.pWidthVal.textContent = els.pWidth.value;
+        toast("当前作品无原图，调整列数请先重新上传图片");
+      }
+      return;
+    }
+    if (!(await confirmRerender())) {
+      if (state.grid) {
+        els.pWidth.value = String(state.grid.w);
+        els.pWidthVal.textContent = els.pWidth.value;
+      }
+      return;
+    }
+    renderCurrent();
   }, 350);
 });
 els.pPalette.addEventListener("change", () => onPaletteToggle(els.pPalette));
@@ -251,15 +437,6 @@ function syncParamUi() {
   els.pPalette.disabled = eva; // quantize toggles have no effect on eva
   els.pDither.disabled = !bead || !els.pPalette.checked;
   $("btn-chart").hidden = !bead || !state.grid;
-}
-
-async function reRenderIfPossible() {
-  if (!state.fileId) {
-    toast("先上传图片再渲染");
-    return;
-  }
-  if (!(await confirmRerender())) return;
-  renderCurrent();
 }
 
 // Palette/dither toggles: with a source image they re-render; a re-edited
@@ -288,7 +465,7 @@ function snapshotOf(grid) {
 
 function pushGridTransition(prev, nextGrid) {
   // Same-dimension grids: record every differing cell as one undo patch.
-  // Returns true when anything actually differed.
+  // Returns the change list (empty when nothing differed).
   const changes = [];
   for (let i = 0; i < prev.cells.length; i += 1) {
     const a = prev.cells[i];
@@ -298,7 +475,7 @@ function pushGridTransition(prev, nextGrid) {
     }
   }
   if (changes.length) state.undoStack.push({ changes });
-  return changes.length > 0;
+  return changes;
 }
 
 const UNDO_SNAPSHOT_LIMIT = 12;
@@ -325,7 +502,7 @@ function pushUndoSnapshot() {
         grid: snapshotOf(state.grid),
         previewB64: state.previewB64,
         itemMeta: state.itemMeta,
-        mode: state.mode,
+        mode: "bead",
       },
     });
     trimUndoSnapshots();
@@ -360,13 +537,14 @@ async function applyGridQuantize() {
     if (!resp.grid_b64) return;
     const next = await gridFromB64(resp.grid_b64);
     if (!state.preQuant) state.preQuant = snapshotOf(source);
-    const changed = pushGridTransition(grid, next);
+    const changes = pushGridTransition(grid, next);
     state.grid = next; // eraser baseline becomes the quantized grid
     state.dirty = true;
     drawGrid();
+    flashDiffCells(changes);
     updateMaterials();
     toast(
-      changed
+      changes.length
         ? "已按 MARD 色板量化当前作品（取消勾选可还原）"
         : "网格已是色板色，无变化",
     );
@@ -388,11 +566,12 @@ function restorePreQuant() {
     cells: snap.cells.map((c) => c.slice()),
     original: snap.original.map((c) => c.slice()),
   };
-  pushGridTransition(state.grid, restored); // Ctrl+Z re-applies the quantize
+  const changes = pushGridTransition(state.grid, restored); // Ctrl+Z re-applies the quantize
   state.grid = restored;
   state.preQuant = null;
   state.dirty = true;
   drawGrid();
+  flashDiffCells(changes);
   updateMaterials();
   toast("已还原到量化前（Ctrl+Z 可回到量化后）");
 }
@@ -409,8 +588,7 @@ async function renderCurrent() {
     return;
   }
   if (!state.fileId) return;
-  state.rendering = true;
-  els.renderState.hidden = false;
+  setRenderingState(true);
   try {
     const resp = await api(bridge.apiPost, "render", {
       file_id: state.fileId,
@@ -427,19 +605,23 @@ async function renderCurrent() {
     state.preQuant = null; // a fresh render has no quantize history
     if (resp.kind === "bead" && resp.grid_b64) {
       state.grid = await gridFromB64(resp.grid_b64);
-      showGridEditor();
+      showGridEditor(true);
     } else {
       state.grid = null;
       showPreview(resp.preview_b64);
     }
     syncParamUi();
     updateMaterials();
-    els.canvasActions.hidden = false;
+    els.canvasActions.hidden = state.view !== "canvas";
   } catch {
+    if (state.grid && state.mode !== "bead") {
+      state.mode = "bead";
+      els.pMode.value = "bead";
+      syncParamUi();
+    }
     /* toast already shown by api() */
   } finally {
-    state.rendering = false;
-    els.renderState.hidden = true;
+    setRenderingState(false);
     if (renderQueued) {
       renderQueued = false;
       renderCurrent();
@@ -454,9 +636,23 @@ function showPreview(b64) {
   els.beadPanel.hidden = true;
   state.canvasMode = "art";
   refreshCanvasLayers();
+  if (!REDUCE_MOTION.matches) {
+    els.previewImg
+      .decode()
+      .catch(() => {})
+      .then(() => {
+        els.previewImg.animate(
+          [
+            { opacity: 0, transform: "scale(0.985)", filter: "blur(6px)" },
+            { opacity: 1, transform: "none", filter: "none" },
+          ],
+          { duration: 360, easing: EASE_SNAPPY },
+        );
+      });
+  }
 }
 
-function showGridEditor() {
+function showGridEditor(withReveal = false) {
   els.dropzone.hidden = true;
   els.canvasScroll.hidden = false;
   els.beadPanel.hidden = false;
@@ -465,20 +661,38 @@ function showGridEditor() {
   els.zoomVal.textContent = "适应";
   refreshCanvasLayers();
   drawGrid();
+  syncBeadToolsPill(true);
+  if (withReveal) triggerCascadeReveal();
 }
 
-/* 成品 / 原图 toggle: which layer fills the canvas area. */
+/* ---------- 成品 / 原图 toggle + Spacebar peek ---------- */
 
 function refreshCanvasLayers() {
-  const source = state.canvasMode === "source" && state.sourceUrl;
-  els.sourceImg.hidden = !source;
-  els.sourceImg.src = source ? state.sourceUrl : "";
-  els.gridCanvas.hidden = source || !state.grid;
-  els.previewImg.hidden = source || state.grid || !state.previewB64;
-  els.zoomBar.hidden = source || !state.grid;
+  const showSource = Boolean(state.canvasMode === "source" && state.sourceUrl);
+  const hasGrid = Boolean(state.grid);
+
+  els.canvasStage.classList.toggle("is-preview-mode", !hasGrid);
+  els.gridCanvas.hidden = !hasGrid;
+  els.fxCanvas.hidden = !hasGrid || showSource;
+  els.previewImg.hidden = hasGrid || !state.previewB64;
+
+  // The source overlay stays mounted so the clip-path wipe can animate.
+  els.sourceImg.hidden = !state.sourceUrl;
+  if (state.sourceUrl && els.sourceImg.src !== state.sourceUrl) {
+    els.sourceImg.src = state.sourceUrl;
+  }
+  els.sourceImg.classList.toggle("is-visible", showSource);
+
+  els.zoomBar.hidden = showSource || !hasGrid;
   $("mode-source").hidden = !state.sourceUrl;
-  $("mode-art").classList.toggle("is-active", !source);
-  $("mode-source").classList.toggle("is-active", source);
+  $("mode-art").classList.toggle("is-active", !showSource);
+  $("mode-source").classList.toggle("is-active", showSource);
+  if (showSource) {
+    els.pickerLoupe.classList.remove("is-visible");
+  } else {
+    ensureFxLoop();
+  }
+  syncCanvasModePill();
 }
 
 $("mode-art").addEventListener("click", () => {
@@ -489,6 +703,14 @@ $("mode-source").addEventListener("click", () => {
   state.canvasMode = "source";
   refreshCanvasLayers();
 });
+
+let spacePeeking = false;
+function endSpacePeek() {
+  if (!spacePeeking) return;
+  spacePeeking = false;
+  state.canvasMode = "art";
+  refreshCanvasLayers();
+}
 
 /* ---------- grid <-> pixels ---------- */
 
@@ -527,85 +749,377 @@ function gridToB64(grid) {
   return cv.toDataURL("image/png").split(",")[1];
 }
 
-/* ---------- grid drawing ---------- */
+/* ---------- overlay tactile fx (#fx-canvas) ----------
+   All motion on the grid lives on one transparent canvas: never a DOM node
+   per cell. The rAF loop only runs while something is animating. */
 
 const GRID_CONTEXT = els.gridCanvas.getContext("2d");
+const FX_CTX = els.fxCanvas.getContext("2d");
+const MAX_ACTIVE_POPS = 80;
+const fx = {
+  hoverCell: -1,
+  pops: [], // { r, c, rgb, t0, dur, kind: "pop" | "flash" }
+  cascade: null, // { t0, dur }
+  raf: 0,
+};
+
+// Theme colors for canvas drawing come from the CSS variables, so the
+// overlay follows the host's light/dark theme.
+const colorProbe = document.createElement("canvas").getContext("2d");
+function cssColorToRgb(value, fallback) {
+  colorProbe.fillStyle = fallback;
+  colorProbe.fillStyle = (value || "").trim() || fallback;
+  const v = colorProbe.fillStyle;
+  if (v.startsWith("#")) {
+    return [1, 3, 5].map((i) => parseInt(v.slice(i, i + 2), 16));
+  }
+  const m = v.match(/[\d.]+/g);
+  return m ? m.slice(0, 3).map(Number) : [0, 0, 0];
+}
+function themeColors() {
+  const cs = getComputedStyle(els.canvasArea);
+  return {
+    panel: cssColorToRgb(cs.getPropertyValue("--panel"), "#fafbfd"),
+    accent: cssColorToRgb(cs.getPropertyValue("--accent"), "#54718f"),
+    danger: cssColorToRgb(cs.getPropertyValue("--danger"), "#d64545"),
+  };
+}
+
+function syncFxSize() {
+  if (els.fxCanvas.width !== els.gridCanvas.width) els.fxCanvas.width = els.gridCanvas.width;
+  if (els.fxCanvas.height !== els.gridCanvas.height) els.fxCanvas.height = els.gridCanvas.height;
+}
+
+function triggerCellFx(i, rgb, kind = "pop") {
+  if (REDUCE_MOTION.matches || !state.grid) return;
+  fx.pops.push({
+    r: Math.floor(i / state.grid.w),
+    c: i % state.grid.w,
+    rgb,
+    t0: performance.now(),
+    dur: kind === "pop" ? 220 : 300,
+    kind,
+  });
+  if (fx.pops.length > MAX_ACTIVE_POPS) fx.pops.shift();
+  ensureFxLoop();
+}
+
+function flashDiffCells(changes) {
+  if (!changes?.length || REDUCE_MOTION.matches || !state.grid) return;
+  const maxShow = 60; // large diffs are sampled evenly
+  const step = Math.max(1, Math.ceil(changes.length / maxShow));
+  for (let idx = 0; idx < changes.length; idx += step) {
+    const ch = changes[idx];
+    triggerCellFx(ch.i, ch.to || ch.from, "flash");
+  }
+}
+
+function triggerCascadeReveal() {
+  if (REDUCE_MOTION.matches || !state.grid) return;
+  fx.cascade = { t0: performance.now(), dur: 420 };
+  ensureFxLoop();
+}
+
+function ensureFxLoop() {
+  if (!fx.raf) fx.raf = requestAnimationFrame(renderFxFrame);
+}
+
+function renderFxFrame(now) {
+  fx.raf = 0;
+  const W = els.fxCanvas.width;
+  const H = els.fxCanvas.height;
+  FX_CTX.clearRect(0, 0, W, H);
+  const grid = state.grid;
+  if (!grid || els.fxCanvas.hidden) return;
+  const px = state.px || cellSize();
+  const theme = themeColors();
+  let alive = false;
+
+  // Diagonal assembly sweep: a panel-colored veil recedes from the top-left
+  // corner with a soft bright leading edge, as if beads were snapped in.
+  if (fx.cascade) {
+    const p = (now - fx.cascade.t0) / fx.cascade.dur;
+    if (p < 1) {
+      alive = true;
+      const eased = 1 - Math.pow(1 - p, 3);
+      const band = Math.max(48, (W + H) * 0.18);
+      const wave = (W + H + band) * eased;
+      const a = (wave - band) / 2;
+      const b = wave / 2;
+      const grad = FX_CTX.createLinearGradient(a, a, b, b);
+      const [pr, pg, pb] = theme.panel;
+      grad.addColorStop(0, "rgba(255,255,255,0)");
+      grad.addColorStop(0.55, "rgba(255,255,255,0.32)");
+      grad.addColorStop(1, `rgba(${pr},${pg},${pb},0.9)`);
+      FX_CTX.fillStyle = grad;
+      FX_CTX.fillRect(0, 0, W, H);
+    } else {
+      fx.cascade = null;
+    }
+  }
+
+  const [ar, ag, ab] = theme.accent;
+  fx.pops = fx.pops.filter((item) => {
+    const t = (now - item.t0) / item.dur;
+    if (t >= 1) return false;
+    alive = true;
+    const x = item.c * px;
+    const y = item.r * px;
+    if (item.kind === "pop") {
+      // Damped spring: the bead bulges, overshoots, then seats on the peg.
+      const scale = 1 + 0.6 * Math.exp(-5 * t) * Math.sin(t * Math.PI * 1.6);
+      const size = px * scale;
+      const off = (px - size) / 2;
+      if (px >= 8) {
+        FX_CTX.shadowColor = `rgba(0,0,0,${0.28 * (1 - t)})`;
+        FX_CTX.shadowBlur = px * 0.45;
+        FX_CTX.shadowOffsetY = px * 0.08;
+      }
+      FX_CTX.fillStyle = rgbCss(item.rgb);
+      FX_CTX.fillRect(x + off, y + off, size, size);
+      FX_CTX.shadowColor = "transparent";
+      FX_CTX.shadowBlur = 0;
+      FX_CTX.shadowOffsetY = 0;
+      FX_CTX.strokeStyle = `rgba(255,255,255,${(1 - t) * 0.78})`;
+      FX_CTX.lineWidth = 1.5;
+      FX_CTX.strokeRect(x + off + 0.75, y + off + 0.75, size - 1.5, size - 1.5);
+    } else {
+      // Soft pulse marking cells changed by undo / quantize.
+      const grow = px * 0.35 * t;
+      FX_CTX.strokeStyle = `rgba(${ar},${ag},${ab},${(1 - t) * 0.95})`;
+      FX_CTX.lineWidth = Math.max(1.5, px * 0.16);
+      FX_CTX.strokeRect(x + 1 - grow, y + 1 - grow, px - 2 + grow * 2, px - 2 + grow * 2);
+    }
+    return true;
+  });
+
+  // Ghost bead crosshair: previews the brush color / eraser's original color.
+  // Functional aid, so it stays on under reduced motion.
+  if (fx.hoverCell >= 0 && fx.hoverCell < grid.cells.length && !stroke) {
+    const r = Math.floor(fx.hoverCell / grid.w);
+    const c = fx.hoverCell % grid.w;
+    const x = c * px;
+    const y = r * px;
+    if (state.tool === "brush") {
+      FX_CTX.fillStyle = `rgba(${state.color[0]},${state.color[1]},${state.color[2]},0.7)`;
+      FX_CTX.fillRect(x + 1, y + 1, px - 2, px - 2);
+    } else if (state.tool === "eraser") {
+      const orig = grid.original[fx.hoverCell];
+      FX_CTX.fillStyle = `rgba(${orig[0]},${orig[1]},${orig[2]},0.6)`;
+      FX_CTX.fillRect(x + 1, y + 1, px - 2, px - 2);
+    }
+    FX_CTX.lineWidth = 1.5;
+    FX_CTX.strokeStyle = "rgba(0,0,0,0.35)";
+    FX_CTX.strokeRect(x - 0.25, y - 0.25, px + 0.5, px + 0.5);
+    FX_CTX.strokeStyle = state.tool === "eraser" ? rgbCss(theme.danger) : "#ffffff";
+    FX_CTX.strokeRect(x + 0.75, y + 0.75, px - 1.5, px - 1.5);
+  }
+
+  if (alive) ensureFxLoop();
+}
+
+/* ---------- grid drawing & zoom ---------- */
 
 function cellSize() {
   if (state.zoom) return state.zoom;
   const pad = 32;
-  const availW = els.canvasScroll.clientWidth - pad;
-  const availH = els.canvasScroll.clientHeight - pad;
+  const availW = els.canvasScroller.clientWidth - pad;
+  const availH = els.canvasScroller.clientHeight - pad;
   if (availW <= 0 || availH <= 0) return 12; // layout not ready; avoid the 3px floor
-  return Math.max(3, Math.min(24, Math.floor(Math.min(availW / state.grid.w, availH / state.grid.h))));
+  return Math.max(ZOOM_MIN, Math.min(24, Math.floor(Math.min(availW / state.grid.w, availH / state.grid.h))));
 }
 
 function drawGrid() {
   const grid = state.grid;
   if (!grid) return;
   const px = cellSize();
+  state.px = px;
   els.gridCanvas.width = grid.w * px;
   els.gridCanvas.height = grid.h * px;
   const ctx = GRID_CONTEXT;
   for (let r = 0; r < grid.h; r += 1) {
     for (let c = 0; c < grid.w; c += 1) {
-      drawCell(ctx, r, c, px);
+      drawCell(ctx, r, c, px, false);
     }
   }
   if (px >= 8) {
     // Subtle grid lines make single-cell aiming possible at high zoom.
     ctx.strokeStyle = "rgba(128,128,128,0.25)";
     ctx.lineWidth = 1;
+    ctx.beginPath();
     for (let c = 0; c <= grid.w; c += 1) {
-      ctx.beginPath();
       ctx.moveTo(c * px + 0.5, 0);
       ctx.lineTo(c * px + 0.5, grid.h * px);
-      ctx.stroke();
     }
     for (let r = 0; r <= grid.h; r += 1) {
-      ctx.beginPath();
       ctx.moveTo(0, r * px + 0.5);
       ctx.lineTo(grid.w * px, r * px + 0.5);
-      ctx.stroke();
     }
+    ctx.stroke();
   }
+  syncFxSize();
+  ensureFxLoop();
 }
 
-function drawCell(ctx, r, c, px) {
+function drawCell(ctx, r, c, px, withLines = true) {
   const [cr, cg, cb] = state.grid.cells[r * state.grid.w + c];
   ctx.fillStyle = `rgb(${cr},${cg},${cb})`;
   ctx.fillRect(c * px, r * px, px, px);
+  if (withLines && px >= 8) {
+    // Redraw this cell's grid lines so painting doesn't erase them.
+    ctx.strokeStyle = "rgba(128,128,128,0.25)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(c * px + 0.5, r * px + 0.5, px, px);
+  }
+}
+
+// Keep the fitted size in sync when the host resizes the iframe.
+let fitRaf = 0;
+new ResizeObserver(() => {
+  if (!state.grid || state.zoom || fitRaf) return;
+  fitRaf = requestAnimationFrame(() => {
+    fitRaf = 0;
+    if (state.grid && !state.zoom && els.canvasScroller.clientWidth > 0 && cellSize() !== state.px) {
+      drawGrid();
+    }
+  });
+}).observe(els.canvasScroller);
+
+function pulseZoomVal() {
+  if (REDUCE_MOTION.matches) return;
+  els.zoomVal.animate(
+    [
+      { transform: "scale(1)" },
+      { transform: "scale(1.16)", offset: 0.4 },
+      { transform: "scale(1)" },
+    ],
+    { duration: 200, easing: EASE_SNAPPY },
+  );
+}
+
+/** Set zoom (null = fit), keeping the point under `anchor` (a pointer event
+ * or null for the viewport center) fixed on screen. */
+function setZoom(next, anchor = null) {
+  if (!state.grid) return;
+  const target = next == null ? null : clamp(Math.round(next), ZOOM_MIN, ZOOM_MAX);
+  const sc = els.canvasScroller;
+  const before = els.gridCanvas.getBoundingClientRect();
+  const scRect = sc.getBoundingClientRect();
+  const ax = anchor ? anchor.clientX : scRect.left + sc.clientWidth / 2;
+  const ay = anchor ? anchor.clientY : scRect.top + sc.clientHeight / 2;
+  const fxr = before.width ? clamp((ax - before.left) / before.width, 0, 1) : 0.5;
+  const fyr = before.height ? clamp((ay - before.top) / before.height, 0, 1) : 0.5;
+
+  state.zoom = target;
+  els.zoomVal.textContent = target ? `${target}px` : "适应";
+  drawGrid();
+
+  const after = els.gridCanvas.getBoundingClientRect();
+  sc.scrollLeft += after.left + fxr * after.width - ax;
+  sc.scrollTop += after.top + fyr * after.height - ay;
 }
 
 $("zoom-in").addEventListener("click", () => {
-  state.zoom = Math.min(40, (state.zoom || cellSize()) + 4);
-  els.zoomVal.textContent = `${state.zoom}px`;
-  drawGrid();
+  if (!state.grid) return;
+  setZoom((state.zoom || cellSize()) + 4);
+  pulseZoomVal();
 });
 $("zoom-out").addEventListener("click", () => {
-  state.zoom = Math.max(3, (state.zoom || cellSize()) - 4);
-  els.zoomVal.textContent = `${state.zoom}px`;
-  drawGrid();
+  if (!state.grid) return;
+  setZoom((state.zoom || cellSize()) - 4);
+  pulseZoomVal();
 });
+els.zoomVal.addEventListener("click", () => {
+  if (!state.grid) return;
+  setZoom(null);
+  pulseZoomVal();
+});
+
+// Ctrl/Cmd + wheel (and trackpad pinch) zoom around the cursor. A float
+// accumulator turns many tiny pinch deltas into smooth integer steps.
+let wheelZoomF = null;
+els.canvasScroller.addEventListener(
+  "wheel",
+  (e) => {
+    if (!state.grid || !(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    const base = state.zoom || cellSize();
+    if (wheelZoomF == null || Math.round(wheelZoomF) !== base) wheelZoomF = base;
+    const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+    wheelZoomF = clamp(wheelZoomF * Math.exp(-dy * 0.0025), ZOOM_MIN, ZOOM_MAX);
+    const next = Math.round(wheelZoomF);
+    if (next !== base) setZoom(next, e);
+  },
+  { passive: false },
+);
 
 /* ---------- editing ---------- */
 
-let stroke = null; // { changes: [{ i, from, to }] }
+let stroke = null; // { changes: [{ i, from, to }], last: cell index }
 
 els.gridCanvas.addEventListener("pointerdown", (e) => {
   if (!state.grid || e.button !== 0) return;
+  const i = eventCell(e);
+  if (i < 0) return;
+  if (state.tool === "picker") {
+    pickColor(state.grid.cells[i]);
+    els.pickerLoupe.classList.remove("is-visible");
+    return; // a pick never turns into a brush stroke
+  }
   els.gridCanvas.setPointerCapture(e.pointerId);
-  stroke = { changes: [] };
-  paintAt(e);
+  stroke = { changes: [], last: -1 };
+  paintTo(i);
+  ensureFxLoop();
 });
 els.gridCanvas.addEventListener("pointermove", (e) => {
-  if (stroke) paintAt(e);
+  const i = eventCell(e);
+  if (i !== fx.hoverCell) {
+    fx.hoverCell = i;
+    ensureFxLoop();
+  }
+  updatePickerLoupe(e, i);
+  if (stroke) {
+    // Coalesced events keep fast strokes dense; paintTo() fills gaps anyway.
+    const events = e.getCoalescedEvents?.() || [e];
+    for (const ev of events) {
+      const ci = eventCell(ev);
+      if (ci >= 0) paintTo(ci);
+      else stroke.last = -1;
+    }
+  }
+});
+els.gridCanvas.addEventListener("pointerleave", () => {
+  fx.hoverCell = -1;
+  els.pickerLoupe.classList.remove("is-visible");
+  ensureFxLoop();
 });
 els.gridCanvas.addEventListener("pointerup", () => commitStroke());
 els.gridCanvas.addEventListener("pointercancel", () => commitStroke());
 
+function updatePickerLoupe(e, cellIndex) {
+  if (state.tool !== "picker" || cellIndex < 0 || !state.grid || state.canvasMode === "source") {
+    els.pickerLoupe.classList.remove("is-visible");
+    return;
+  }
+  const rgb = state.grid.cells[cellIndex];
+  const code = BEAD_RGB_BY_CODE.get(rgb.join(",")) || `≈${nearestBeadCode(rgb)}`;
+  // Viewport space: the loupe lives outside the scroller, so no scroll math.
+  const vp = els.canvasScroll.getBoundingClientRect();
+  const lw = els.pickerLoupe.offsetWidth || 90;
+  const lh = els.pickerLoupe.offsetHeight || 28;
+  let x = e.clientX - vp.left + 16;
+  let y = e.clientY - vp.top - lh - 10;
+  if (x + lw > vp.width - 8) x = e.clientX - vp.left - lw - 16; // flip left near the edge
+  if (y < 8) y = e.clientY - vp.top + 18; // flip below near the top
+  els.loupeDot.style.background = rgbCss(rgb);
+  els.loupeCode.textContent = code;
+  els.pickerLoupe.style.transform = `translate3d(${Math.round(clamp(x, 8, vp.width - lw - 8))}px, ${Math.round(clamp(y, 8, vp.height - lh - 8))}px, 0)`;
+  els.pickerLoupe.classList.add("is-visible");
+}
+
 function eventCell(e) {
-  const px = cellSize();
+  if (!state.grid) return -1;
+  const px = state.px || cellSize();
   const rect = els.gridCanvas.getBoundingClientRect();
   const c = Math.floor((e.clientX - rect.left) / px);
   const r = Math.floor((e.clientY - rect.top) / px);
@@ -613,20 +1127,48 @@ function eventCell(e) {
   return r * state.grid.w + c;
 }
 
-function paintAt(e) {
-  const i = eventCell(e);
-  if (i < 0 || !stroke) return;
-  let color;
-  if (state.tool === "eraser") color = state.grid.original[i].slice();
-  else if (state.tool === "picker") {
-    pickColor(state.grid.cells[i]);
-    return;
-  } else color = state.color.slice();
+/** Paint from the stroke's last cell to `i` along a Bresenham line, so fast
+ * drags leave a continuous trail instead of dotted gaps. */
+function paintTo(i) {
+  if (!stroke || !state.grid) return;
+  const w = state.grid.w;
+  if (stroke.last < 0 || stroke.last === i) {
+    paintCell(i);
+  } else {
+    let x0 = stroke.last % w;
+    let y0 = Math.floor(stroke.last / w);
+    const x1 = i % w;
+    const y1 = Math.floor(i / w);
+    const dx = Math.abs(x1 - x0);
+    const dy = -Math.abs(y1 - y0);
+    const sx = x0 < x1 ? 1 : -1;
+    const sy = y0 < y1 ? 1 : -1;
+    let err = dx + dy;
+    for (;;) {
+      paintCell(y0 * w + x0);
+      if (x0 === x1 && y0 === y1) break;
+      const e2 = 2 * err;
+      if (e2 >= dy) {
+        err += dy;
+        x0 += sx;
+      }
+      if (e2 <= dx) {
+        err += dx;
+        y0 += sy;
+      }
+    }
+  }
+  stroke.last = i;
+}
+
+function paintCell(i) {
+  const color = state.tool === "eraser" ? state.grid.original[i].slice() : state.color.slice();
   const current = state.grid.cells[i];
   if (current[0] === color[0] && current[1] === color[1] && current[2] === color[2]) return;
   stroke.changes.push({ i, from: current.slice(), to: color });
   state.grid.cells[i] = color;
-  drawCell(GRID_CONTEXT, Math.floor(i / state.grid.w), i % state.grid.w, cellSize());
+  drawCell(GRID_CONTEXT, Math.floor(i / state.grid.w), i % state.grid.w, state.px || cellSize());
+  triggerCellFx(i, color, "pop");
 }
 
 function commitStroke() {
@@ -637,6 +1179,7 @@ function commitStroke() {
     updateMaterials();
   }
   stroke = null;
+  ensureFxLoop(); // bring the ghost crosshair back
 }
 
 function undo() {
@@ -659,34 +1202,109 @@ function undo() {
     state.itemMeta = snap.itemMeta;
     state.mode = snap.mode;
     els.pMode.value = snap.mode;
+    if (snap.grid.w >= 16 && snap.grid.w <= 120) {
+      els.pWidth.value = String(snap.grid.w);
+      els.pWidthVal.textContent = String(snap.grid.w);
+    }
     state.canvasMode = "art";
     state.dirty = true;
     state.preQuant = null;
     syncParamUi();
-    showGridEditor();
+    showGridEditor(false);
+    flashAll();
     updateMaterials();
     els.canvasActions.hidden = false;
     return;
   }
-  const px = cellSize();
-  for (const { i, from } of entry.changes.reverse()) {
+  const px = state.px || cellSize();
+  const restored = entry.changes.slice().reverse();
+  for (const { i, from } of restored) {
     state.grid.cells[i] = from.slice();
     drawCell(GRID_CONTEXT, Math.floor(i / state.grid.w), i % state.grid.w, px);
   }
+  flashDiffCells(restored.map(({ i, from }) => ({ i, to: from })));
   updateMaterials();
 }
 
+function flashAll() {
+  if (REDUCE_MOTION.matches || !state.grid) return;
+  triggerCascadeReveal();
+}
+
+/* ---------- keyboard ---------- */
+
 document.addEventListener("keydown", (e) => {
-  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "z") return;
-  const tag = e.target?.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-  if (state.view === "canvas") {
+  if (e.key === "Escape") {
+    if (els.confirmModal.dataset.open === "true") {
+      settleConfirm(false);
+    } else if (els.detailModal.dataset.open === "true") {
+      closeModalWithMorph();
+    }
+    return;
+  }
+  if (anyModalOpen() || state.view !== "canvas" || isTypingTarget(e.target)) return;
+
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "z") {
     e.preventDefault();
     undo();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+  if (e.code === "Space") {
+    // Buttons keep their native Space activation.
+    if (e.target?.closest?.("button, [role='button']")) return;
+    if (!state.sourceUrl) return;
+    e.preventDefault();
+    if (!e.repeat && state.canvasMode === "art") {
+      spacePeeking = true;
+      state.canvasMode = "source";
+      refreshCanvasLayers();
+    }
+    return;
+  }
+
+  if (!state.grid || e.repeat) return;
+  const key = e.key.toLowerCase();
+  const toolKeys = { b: "brush", e: "eraser", i: "picker" };
+  if (toolKeys[key]) {
+    state.tool = toolKeys[key];
+    syncBeadToolsUi();
+  } else if (key === "0") {
+    setZoom(null);
+    pulseZoomVal();
+  } else if (key === "+" || key === "=") {
+    setZoom((state.zoom || cellSize()) + 4);
+    pulseZoomVal();
+  } else if (key === "-" || key === "_") {
+    setZoom((state.zoom || cellSize()) - 4);
+    pulseZoomVal();
   }
 });
+document.addEventListener("keyup", (e) => {
+  if (e.code === "Space") endSpacePeek();
+});
+window.addEventListener("blur", endSpacePeek);
 
-for (const btn of document.querySelectorAll(".tool")) {
+/* ---------- tools (scoped: never touches .canvas-toolbar) ---------- */
+
+const beadToolButtons = Array.from(els.beadPanel.querySelectorAll("[data-tool]"));
+
+function syncBeadToolsUi() {
+  for (const btn of beadToolButtons) {
+    if (btn.dataset.tool === "undo") continue;
+    const active = btn.dataset.tool === state.tool;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  }
+  if (state.tool !== "picker") {
+    els.pickerLoupe.classList.remove("is-visible");
+  }
+  syncBeadToolsPill();
+  ensureFxLoop();
+}
+
+for (const btn of beadToolButtons) {
   btn.addEventListener("click", () => {
     const tool = btn.dataset.tool;
     if (tool === "undo") {
@@ -694,29 +1312,47 @@ for (const btn of document.querySelectorAll(".tool")) {
       return;
     }
     state.tool = tool;
-    for (const other of document.querySelectorAll(".tool")) {
-      other.classList.toggle("is-active", other === btn);
-    }
+    syncBeadToolsUi();
   });
+}
+
+function updateCurrentColor(animate = true) {
+  els.currentDot.style.background = rgbCss(state.color);
+  els.currentLabel.textContent = state.selectedCode
+    ? `${state.selectedCode} · ${rgbHex(state.color)}`
+    : `自由色 · ${rgbHex(state.color)}`;
+  if (animate && !REDUCE_MOTION.matches) {
+    els.currentDot.animate(
+      [{ transform: "scale(0.7)" }, { transform: "scale(1.15)", offset: 0.55 }, { transform: "scale(1)" }],
+      { duration: 320, easing: EASE_SNAPPY },
+    );
+  }
+}
+
+function clearBeadSelection() {
+  for (const el of els.beadPanel.querySelectorAll(".bead.is-selected")) {
+    el.classList.remove("is-selected");
+  }
 }
 
 function pickColor(rgb) {
   const code = BEAD_RGB_BY_CODE.get(rgb.join(","));
   if (code) {
-    const swatch = els.swatches.querySelector(`[data-code="${code}"]`);
-    if (swatch) {
-      selectBead(swatch, rgb);
-      state.tool = "brush";
-      for (const other of document.querySelectorAll(".tool")) {
-        other.classList.toggle("is-active", other.dataset.tool === "brush");
-      }
-      toast(`已取色：${code}`);
-      return;
-    }
+    selectBeadByCode(code, rgb, null);
+    // Bring the picked bead into view in the full palette.
+    els.swatches
+      .querySelector(`.bead[data-code="${code}"]`)
+      ?.scrollIntoView({ block: "nearest", behavior: REDUCE_MOTION.matches ? "auto" : "smooth" });
+    toast(`已取色：${code}`);
+    return;
   }
-  els.freeColor.value = `#${rgb.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+  els.freeColor.value = rgbHex(rgb);
+  state.selectedCode = null;
   state.color = rgb.slice();
   state.tool = "brush";
+  clearBeadSelection();
+  syncBeadToolsUi();
+  updateCurrentColor();
   toast("已取色（非色板色）");
 }
 
@@ -730,32 +1366,44 @@ function buildSwatches(filter = "") {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "bead";
+    if (state.selectedCode === code) btn.classList.add("is-selected");
     btn.dataset.code = code;
     btn.title = code;
-    btn.style.background = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
-    btn.addEventListener("click", () => selectBead(btn, rgb));
+    btn.setAttribute("aria-label", code);
+    btn.style.background = rgbCss(rgb);
+    btn.addEventListener("click", () => selectBeadByCode(code, rgb, btn));
     frag.appendChild(btn);
   }
   els.swatches.replaceChildren(frag);
 }
 
-function selectBead(el, rgb) {
-  els.swatches.querySelector(".bead.is-selected")?.classList.remove("is-selected");
-  el.classList.add("is-selected");
+/** Single source of truth for bead selection: highlights the code in BOTH
+ * the recommended row and the full palette. */
+function selectBeadByCode(code, rgb, clickedEl = null) {
+  state.selectedCode = code || null;
   state.color = rgb.slice();
   state.tool = "brush";
-  for (const other of document.querySelectorAll(".tool")) {
-    other.classList.toggle("is-active", other.dataset.tool === "brush");
+  syncBeadToolsUi();
+
+  clearBeadSelection();
+  const targets = code
+    ? Array.from(els.beadPanel.querySelectorAll(`.bead[data-code="${code}"]`))
+    : clickedEl
+      ? [clickedEl]
+      : [];
+  for (const el of targets) {
+    el.classList.add("is-selected");
   }
-  if (!REDUCE_MOTION.matches) {
-    el.animate(
+  updateCurrentColor();
+  if (clickedEl && !REDUCE_MOTION.matches) {
+    clickedEl.animate(
       [
-        { transform: "scale(1.1) rotate(0deg)" },
-        { transform: "scale(1.18) rotate(-5deg)", offset: 0.4 },
-        { transform: "scale(1.12) rotate(4deg)", offset: 0.75 },
-        { transform: "scale(1.1) rotate(0deg)" },
+        { transform: "scale(0.92)" },
+        { transform: "scale(1.28) rotate(-6deg)", offset: 0.42 },
+        { transform: "scale(1.14) rotate(3deg)", offset: 0.74 },
+        { transform: "scale(1.18) rotate(0deg)" },
       ],
-      { duration: 240, easing: "cubic-bezier(0.23, 1, 0.32, 1)" },
+      { duration: 320, easing: EASE_SNAPPY },
     );
   }
 }
@@ -763,9 +1411,12 @@ function selectBead(el, rgb) {
 els.beadSearch.addEventListener("input", () => buildSwatches(els.beadSearch.value));
 els.freeColor.addEventListener("input", () => {
   const hex = els.freeColor.value.slice(1);
+  state.selectedCode = null;
   state.color = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
-  els.swatches.querySelector(".bead.is-selected")?.classList.remove("is-selected");
+  clearBeadSelection();
   state.tool = "brush";
+  syncBeadToolsUi();
+  updateCurrentColor(false);
 });
 
 /* ---------- materials + recommended beads (client-side counting) ---------- */
@@ -827,14 +1478,16 @@ function renderRecommended(usage) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "bead";
+    if (state.selectedCode === code) btn.classList.add("is-selected");
     btn.dataset.code = code;
     btn.title = `${code} × ${n}`;
-    btn.style.background = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+    btn.setAttribute("aria-label", `${code}，${n} 颗`);
+    btn.style.background = rgbCss(rgb);
     const badge = document.createElement("span");
     badge.className = "n";
     badge.textContent = n > 999 ? "999+" : String(n);
     btn.appendChild(badge);
-    btn.addEventListener("click", () => selectBead(btn, rgb));
+    btn.addEventListener("click", () => selectBeadByCode(code, rgb, btn));
     frag.appendChild(btn);
   }
   if (sorted.length > RECOMMEND_MAX) {
@@ -898,7 +1551,8 @@ $("btn-chart").addEventListener("click", async () => {
       height: grid.h,
       cells: grid.cells,
     });
-    openModal({
+    currentItem = null;
+    openModalWithMorph(null, {
       artB64: resp.chart_b64 || resp.preview_b64,
       chartB64: null,
       meta: [
@@ -970,7 +1624,7 @@ $("btn-save").addEventListener("click", async () => {
   }
 });
 
-/* ---------- gallery ---------- */
+/* ---------- gallery & View Transitions hero morph ---------- */
 
 function fmtDate(ts) {
   const d = new Date((ts || 0) * 1000);
@@ -1006,21 +1660,32 @@ async function refreshGallery(append = false) {
     els.galleryCount.textContent = total ? `· ${total} 张` : "";
     els.galleryEmpty.hidden = items.length > 0 || total > 0;
     const frag = document.createDocumentFragment();
-    for (const item of items) {
+    items.forEach((item, idx) => {
       const card = document.createElement("div");
       card.className = "gallery-card";
       card.dataset.id = item.id;
+      card.tabIndex = 0;
+      card.setAttribute("role", "button");
+      card.style.setProperty("--i", String(idx));
       const img = document.createElement("img");
       if (item.thumb_b64) img.src = `data:image/jpeg;base64,${item.thumb_b64}`;
       img.alt = item.caption || item.id;
+      img.decoding = "async";
       const meta = document.createElement("div");
       meta.className = "meta";
       const label = item.caption || MODE_NAMES[item.mode] || item.mode;
       meta.textContent = `${label} · ${fmtDate(item.ts)}`;
+      card.setAttribute("aria-label", meta.textContent);
       card.append(img, meta);
-      card.addEventListener("click", () => openGalleryItem(item.id));
+      card.addEventListener("click", () => openGalleryItem(item.id, img));
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openGalleryItem(item.id, img);
+        }
+      });
       frag.appendChild(card);
-    }
+    });
     if (append) {
       els.galleryGrid.appendChild(frag);
     } else {
@@ -1036,12 +1701,16 @@ $("btn-refresh").addEventListener("click", () => refreshGallery(false));
 $("btn-more").addEventListener("click", () => refreshGallery(true));
 
 let currentItem = null;
+let activeHeroImg = null;
+let galleryOpening = false;
 
-async function openGalleryItem(id) {
+async function openGalleryItem(id, sourceImg = null) {
+  if (galleryOpening) return; // ignore double clicks while fetching
+  galleryOpening = true;
   try {
     const item = await api(bridge.apiGet, "gallery/item", { id });
     currentItem = item;
-    openModal({
+    openModalWithMorph(sourceImg, {
       artB64: item.art_b64,
       chartB64: item.chart_b64,
       meta: [
@@ -1055,6 +1724,8 @@ async function openGalleryItem(id) {
     });
   } catch {
     /* toast already shown */
+  } finally {
+    galleryOpening = false;
   }
 }
 
@@ -1069,16 +1740,58 @@ function openModal({ artB64, chartB64, meta, mode, downloadB64, downloadName }) 
   els.detailDelete.hidden = isChart;
   els.detailModal.dataset.downloadB64 = downloadB64 || artB64;
   els.detailModal.dataset.downloadName = downloadName || `pindouba_${Date.now()}.png`;
-  els.detailModal.hidden = false;
+  setModalOpen(els.detailModal, true);
 }
 
-function closeModal() {
-  els.detailModal.hidden = true;
-  currentItem = null;
+function canMorph(img) {
+  return Boolean(document.startViewTransition && !REDUCE_MOTION.matches && img?.isConnected);
 }
-els.detailClose.addEventListener("click", closeModal);
+
+function openModalWithMorph(sourceImg, payload) {
+  if (!canMorph(sourceImg) || !payload.artB64) {
+    activeHeroImg = null;
+    openModal(payload);
+    return;
+  }
+  activeHeroImg = sourceImg;
+  sourceImg.style.viewTransitionName = "hero-art";
+  const vt = document.startViewTransition(async () => {
+    sourceImg.style.viewTransitionName = "";
+    els.detailArt.style.viewTransitionName = "hero-art";
+    openModal(payload);
+    // Decode before the "new" snapshot, or the morph can capture a 0x0 image.
+    await els.detailArt.decode().catch(() => {});
+  });
+  vt.finished.finally(() => {
+    els.detailArt.style.viewTransitionName = "";
+  });
+}
+
+function closeModalWithMorph() {
+  const finishClose = () => {
+    setModalOpen(els.detailModal, false);
+    currentItem = null;
+  };
+  const hero = activeHeroImg;
+  activeHeroImg = null;
+  if (!canMorph(hero) || els.detailArt.hidden) {
+    finishClose();
+    return;
+  }
+  els.detailArt.style.viewTransitionName = "hero-art";
+  const vt = document.startViewTransition(() => {
+    els.detailArt.style.viewTransitionName = "";
+    hero.style.viewTransitionName = "hero-art";
+    finishClose();
+  });
+  vt.finished.finally(() => {
+    hero.style.viewTransitionName = "";
+  });
+}
+
+els.detailClose.addEventListener("click", closeModalWithMorph);
 els.detailModal.addEventListener("click", (e) => {
-  if (e.target === els.detailModal) closeModal();
+  if (e.target === els.detailModal) closeModalWithMorph();
 });
 
 els.detailDownload.addEventListener("click", () => {
@@ -1093,22 +1806,33 @@ els.detailDownload.addEventListener("click", () => {
 
 els.detailReedit.addEventListener("click", async () => {
   if (!currentItem?.grid_b64) return;
-  state.grid = await gridFromB64(currentItem.grid_b64);
-  state.previewB64 = currentItem.art_b64;
-  state.itemMeta = currentItem;
+  const item = currentItem;
+  state.grid = await gridFromB64(item.grid_b64);
+  state.previewB64 = item.art_b64;
+  state.itemMeta = item;
   state.dirty = true; // editing a gallery copy: param re-render needs the source image
   state.preQuant = null; // fresh copy from the gallery
   state.undoStack = []; // same: no history across gallery loads
   state.fileId = null;
+  if (state.sourceUrl) {
+    // The previous upload's 原图 no longer belongs to this artwork.
+    URL.revokeObjectURL(state.sourceUrl);
+    state.sourceUrl = null;
+  }
   state.mode = "bead";
   els.pMode.value = "bead";
+  if (state.grid.w >= 16 && state.grid.w <= 120) {
+    els.pWidth.value = String(state.grid.w);
+    els.pWidthVal.textContent = String(state.grid.w);
+  }
   syncParamUi();
-  closeModal();
-  // Switch the view FIRST: cellSize() reads the canvas area's layout, and
-  // drawing while the view is still display:none collapses the fit to the
-  // 3px floor (the "tiny grid" bug).
+  activeHeroImg = null;
+  setModalOpen(els.detailModal, false);
+  currentItem = null;
+  // Views stay laid out (no display:none), so cellSize() is valid even
+  // before the crossfade finishes: no "tiny grid" regression.
   switchView("canvas");
-  showGridEditor();
+  showGridEditor(true);
   updateMaterials();
   els.canvasActions.hidden = false;
   toast("已载入画布，可继续编辑；改参数需重新上传原图");
@@ -1116,10 +1840,13 @@ els.detailReedit.addEventListener("click", async () => {
 
 els.detailDelete.addEventListener("click", async () => {
   if (!currentItem) return;
+  const id = currentItem.id;
   if (!(await askConfirm("确定删除这件作品？"))) return;
   try {
-    await api(bridge.apiPost, "gallery/delete", { id: currentItem.id });
-    closeModal();
+    await api(bridge.apiPost, "gallery/delete", { id });
+    activeHeroImg = null;
+    setModalOpen(els.detailModal, false);
+    currentItem = null;
     refreshGallery();
     toast("已删除");
   } catch {
@@ -1132,3 +1859,5 @@ els.detailDelete.addEventListener("click", async () => {
 buildSwatches();
 syncParamUi();
 updateMaterials();
+updateCurrentColor(false);
+syncBeadToolsUi();

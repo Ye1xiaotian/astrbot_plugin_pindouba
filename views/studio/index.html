@@ -7,8 +7,8 @@
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
-    <header class="topbar">
-      <nav class="tabs" id="tabs">
+    <header class="topbar" id="topbar">
+      <nav class="tabs seg-track" id="tabs" aria-label="视图">
         <button class="tab is-active" data-view="canvas" type="button">工作台</button>
         <button class="tab" data-view="gallery" type="button">画廊</button>
       </nav>
@@ -45,48 +45,87 @@
             <span>色板抖动</span>
           </label>
           <p class="hint" id="param-hint">上传图片后按当前参数自动渲染；改参数会自动重渲。</p>
-          <p class="hint warn" id="render-state" hidden>渲染中…</p>
+          <p class="hint warn render-state" id="render-state" hidden>
+            <span class="spinner" aria-hidden="true"></span>渲染中…
+          </p>
+          <div class="shortcuts hint" aria-label="快捷键">
+            <p><kbd>B</kbd> 画笔 <kbd>E</kbd> 橡皮 <kbd>I</kbd> 吸色</p>
+            <p><kbd>Ctrl</kbd>+<kbd>Z</kbd> 撤销 <kbd>Space</kbd> 按住看原图</p>
+            <p><kbd>Ctrl</kbd>+滚轮 缩放 <kbd>0</kbd> 适应</p>
+          </div>
         </aside>
 
         <div class="canvas-area" id="canvas-area">
+          <div class="drop-overlay" id="drop-overlay" aria-hidden="true">
+            <div class="drop-overlay-card">
+              <div class="drop-overlay-icon">🧩</div>
+              <p>松开鼠标，立即渲染拼豆画</p>
+            </div>
+          </div>
+
           <div class="dropzone" id="dropzone">
             <div class="dropzone-inner">
-              <div class="dropzone-icon">🧩</div>
-              <p>把图片拖到这里，或</p>
+              <div class="dropzone-icon" aria-hidden="true">🧩</div>
+              <p class="dropzone-title">把图片拖到这里，或</p>
               <button id="btn-upload" class="primary" type="button">上传图片</button>
               <input id="file-input" type="file" accept="image/*" hidden />
               <p class="hint">jpg / png / webp / gif / bmp，≤ 20MB</p>
+              <p class="dropzone-busy" aria-live="polite">正在上传并渲染…</p>
             </div>
           </div>
-          <div class="canvas-scroll" id="canvas-scroll" hidden>
-            <div class="canvas-toolbar" id="canvas-toolbar">
-              <button id="mode-art" class="tool is-active" type="button">成品</button>
-              <button id="mode-source" class="tool" type="button" hidden>原图</button>
+
+          <!-- 视口：HUD 浮在滚动层之外，放大滚动时不会跟着内容跑 -->
+          <div class="canvas-viewport" id="canvas-scroll" hidden>
+            <div class="canvas-scroller" id="canvas-scroller">
+              <div class="canvas-stage" id="canvas-stage">
+                <canvas id="grid-canvas"></canvas>
+                <canvas id="fx-canvas" class="fx-canvas" aria-hidden="true"></canvas>
+                <img id="preview-img" class="preview-img" alt="渲染结果" hidden />
+                <img id="source-img" class="preview-img source-overlay" alt="原图" hidden />
+              </div>
             </div>
-            <canvas id="grid-canvas"></canvas>
-            <img id="source-img" class="preview-img" alt="原图" hidden />
-            <img id="preview-img" class="preview-img" alt="渲染结果" hidden />
-            <div class="zoom" id="zoom-bar" hidden>
-              <button id="zoom-out" type="button" aria-label="缩小">−</button>
-              <span id="zoom-val">适应</span>
-              <button id="zoom-in" type="button" aria-label="放大">＋</button>
+
+            <div class="canvas-toolbar hud" id="canvas-toolbar">
+              <button id="mode-art" class="seg-btn is-active" type="button">成品</button>
+              <button id="mode-source" class="seg-btn" type="button" hidden title="点击切换，或按住空格键瞬时对照原图">原图</button>
+            </div>
+
+            <div class="picker-loupe" id="picker-loupe" aria-hidden="true">
+              <span class="loupe-dot" id="loupe-dot"></span>
+              <span class="loupe-code" id="loupe-code"></span>
+            </div>
+
+            <div class="zoom hud" id="zoom-bar" hidden>
+              <button id="zoom-out" type="button" aria-label="缩小" title="缩小 (-)">−</button>
+              <button id="zoom-val" class="zoom-val" type="button" title="点击重置为适应画布 (0)">适应</button>
+              <button id="zoom-in" type="button" aria-label="放大" title="放大 (+)">＋</button>
             </div>
           </div>
         </div>
 
         <aside class="side bead-panel" id="bead-panel" hidden>
           <h2>豆子盘</h2>
-          <div class="tools">
-            <button class="tool is-active" data-tool="brush" type="button" title="用选中的豆子涂色">画笔</button>
-            <button class="tool" data-tool="eraser" type="button" title="恢复为原始渲染色">橡皮</button>
-            <button class="tool" data-tool="picker" type="button" title="从格子取色">吸色</button>
-            <button class="tool" data-tool="undo" type="button" title="撤销上一笔 (Ctrl+Z)">撤销</button>
+          <div class="tool-row">
+            <div class="tools seg-track" role="group" aria-label="绘制工具">
+              <button class="tool is-active" data-tool="brush" type="button" title="用选中的豆子涂色 (B)">画笔</button>
+              <button class="tool" data-tool="eraser" type="button" title="恢复为原始渲染色 (E)">橡皮</button>
+              <button class="tool" data-tool="picker" type="button" title="从格子取色 (I)">吸色</button>
+            </div>
+            <button class="tool-undo" data-tool="undo" type="button" title="撤销上一笔 (Ctrl+Z)" aria-label="撤销">
+              <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                <path d="M7.5 5 3.5 9l4 4M4 9h7.5a5 5 0 0 1 0 10H9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" transform="translate(0 -2)" />
+              </svg>
+            </button>
+          </div>
+          <div class="current-color" id="current-color" aria-live="polite">
+            <span class="current-dot" id="current-dot"></span>
+            <span class="current-label" id="current-label">自由色</span>
           </div>
           <div class="rec" id="rec-section" hidden>
             <h3>本图所需</h3>
             <div class="swatches rec-swatches" id="rec-swatches"></div>
           </div>
-          <input id="bead-search" class="bead-search" type="text" placeholder="按色号搜索，如 C9" />
+          <input id="bead-search" class="bead-search" type="search" placeholder="按色号搜索，如 C9" />
           <div class="swatches" id="swatches"></div>
           <label class="free-color">
             <span>自由取色</span>
@@ -100,7 +139,7 @@
       </section>
 
       <!-- 画廊 -->
-      <section class="studio-view" id="view-gallery">
+      <section class="studio-view" id="view-gallery" inert>
         <div class="gallery-head">
           <h2>画廊 <span id="gallery-count" class="count"></span></h2>
           <div class="head-actions">
@@ -109,13 +148,13 @@
           </div>
         </div>
         <div class="gallery-grid" id="gallery-grid">
-          <p class="hint" id="gallery-empty">还没有作品：在聊天里拼一张，或在工作台保存一张。</p>
+          <p class="gallery-empty" id="gallery-empty">还没有作品：在聊天里拼一张，或在工作台保存一张。</p>
         </div>
       </section>
     </main>
 
     <!-- 大图/详情 -->
-    <div class="modal" id="detail-modal" hidden>
+    <div class="modal" id="detail-modal" data-open="false" inert role="dialog" aria-modal="true" aria-label="作品详情">
       <div class="modal-card">
         <button class="modal-close" id="detail-close" type="button" aria-label="关闭">×</button>
         <div class="modal-body">
@@ -134,7 +173,7 @@
     </div>
 
     <!-- 页内确认框：沙箱 iframe 里 confirm() 被浏览器静默屏蔽，必须自建 -->
-    <div class="modal" id="confirm-modal" hidden>
+    <div class="modal" id="confirm-modal" data-open="false" inert role="alertdialog" aria-modal="true" aria-labelledby="confirm-text">
       <div class="modal-card confirm-card">
         <p id="confirm-text"></p>
         <div class="confirm-actions">
@@ -144,7 +183,10 @@
       </div>
     </div>
 
-    <div class="toast" id="toast" hidden></div>
+    <div class="toast" id="toast" data-open="false" role="status" aria-live="polite">
+      <span class="toast-dot" aria-hidden="true"></span>
+      <span class="toast-text" id="toast-text"></span>
+    </div>
     <script type="module" src="./app.js"></script>
   </body>
 </html>
